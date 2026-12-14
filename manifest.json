@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "网页倍速助手 (Stealth Speed)",
-  "version": "1.1.0",
-  "description": "面向学习与视频网页的 HTML5 隐身倍速控制插件，支持拦截 ratechange 检测、防强制回退 currentTime、伪装 playbackRate、防失焦暂停与 iframe/Shadow DOM 视频控制。",
+  "version": "1.3.0",
+  "description": "HTML5 隐身倍速控制插件（0.0625x~16x），支持全屏页内悬浮控制器、静音与自动播放兜底、播完/起播归零、缓冲假死恢复、画中画与防暂停/防回退。",
   "permissions": [
     "storage",
     "tabs"
@@ -37,7 +37,7 @@
       ],
       "run_at": "document_start",
       "all_frames": true,
-      "match_about_blank": true,
+      "match_origin_as_fallback": true,
       "world": "MAIN"
     },
     {
@@ -49,7 +49,7 @@
       ],
       "run_at": "document_start",
       "all_frames": true,
-      "match_about_blank": true,
+      "match_origin_as_fallback": true,
       "world": "ISOLATED"
     }
   ]

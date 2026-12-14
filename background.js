@@ -1,10 +1,15 @@
 const DEFAULT_SITE_CONFIG = {
   enabled: false,
   rate: 1.0,
+  lastActiveRate: 2.0,
   stealth: true,
   antiBlur: true,
   blockAutoPause: true,
   blockAutoRewind: true,
+  rewindOnEnd: true,
+  startFromZero: false,
+  autoMute: false,
+  showHud: true,
   debugLog: false
 };
 
@@ -22,6 +27,13 @@ function extractHost(url) {
   return '';
 }
 
+function clampRate(val) {
+  const numRate = Number(val);
+  if (!Number.isFinite(numRate)) return 1.0;
+  const clamped = Math.min(16, Math.max(0.0625, numRate));
+  return clamped < 0.1 ? Math.round(clamped * 10000) / 10000 : Math.round(clamped * 100) / 100;
+}
+
 async function getAllSiteConfigs() {
   const result = await chrome.storage.local.get(STORAGE_KEY);
   return result[STORAGE_KEY] || {};
@@ -36,10 +48,17 @@ async function getSiteConfig(host) {
 async function saveSiteConfig(host, patch) {
   if (!host) return { ...DEFAULT_SITE_CONFIG };
   const all = await getAllSiteConfigs();
-  const next = { ...DEFAULT_SITE_CONFIG, ...(all[host] || {}), ...patch };
-  // Clamp playback rate safely
-  const numRate = Number(next.rate);
-  next.rate = Number.isFinite(numRate) ? Math.min(16, Math.max(0.1, Math.round(numRate * 100) / 100)) : 1.0;
+  const prev = { ...DEFAULT_SITE_CONFIG, ...(all[host] || {}) };
+  const next = { ...prev, ...patch };
+  next.rate = clampRate(next.rate);
+  if (Math.abs(next.rate - 1) > 0.001) {
+    next.lastActiveRate = next.rate;
+  } else {
+    next.lastActiveRate = clampRate(next.lastActiveRate || prev.lastActiveRate || 2.0);
+    if (Math.abs(next.lastActiveRate - 1) <= 0.001) {
+      next.lastActiveRate = 2.0;
+    }
+  }
   all[host] = next;
   await chrome.storage.local.set({ [STORAGE_KEY]: all });
   return next;
@@ -129,12 +148,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         nextRate = 1.0;
       } else {
         const base = current.enabled ? current.rate : 1.0;
-        nextRate = Math.round((base + (message.delta || 0)) * 100) / 100;
-        nextRate = Math.min(16, Math.max(0.25, nextRate));
+        nextRate = clampRate(base + (message.delta || 0));
       }
       const next = await saveSiteConfig(host, {
         enabled: true,
         rate: nextRate
+      });
+      await broadcastConfigToTab(tabId, next, { fromShortcut: true, shortcutKind: 'rate' });
+      sendResponse({ host, config: next });
+    });
+    return true;
+  }
+
+  if (message.type === 'TOGGLE_LAST_RATE') {
+    const tabId = sender.tab?.id;
+    const host = extractHost(sender.tab?.url || '');
+    getSiteConfig(host).then(async (current) => {
+      const isCurrentlyCustom = current.enabled && Math.abs(current.rate - 1) > 0.001;
+      const targetRate = isCurrentlyCustom ? 1.0 : (current.lastActiveRate && Math.abs(current.lastActiveRate - 1) > 0.001 ? current.lastActiveRate : 2.0);
+      const next = await saveSiteConfig(host, {
+        enabled: true,
+        rate: targetRate,
+        lastActiveRate: isCurrentlyCustom ? current.rate : current.lastActiveRate
       });
       await broadcastConfigToTab(tabId, next, { fromShortcut: true, shortcutKind: 'rate' });
       sendResponse({ host, config: next });
@@ -151,6 +186,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         blockAutoPause: !current.blockAutoPause
       });
       await broadcastConfigToTab(tabId, next, { fromShortcut: true, shortcutKind: 'pause' });
+      sendResponse({ host, config: next });
+    });
+    return true;
+  }
+
+  if (message.type === 'TOGGLE_HUD') {
+    const tabId = sender.tab?.id;
+    const host = extractHost(sender.tab?.url || '');
+    getSiteConfig(host).then(async (current) => {
+      const next = await saveSiteConfig(host, {
+        showHud: current.showHud === false
+      });
+      await broadcastConfigToTab(tabId, next, { fromShortcut: true, shortcutKind: 'hud' });
+      sendResponse({ host, config: next });
+    });
+    return true;
+  }
+
+  if (message.type === 'TOGGLE_MUTE') {
+    const tabId = sender.tab?.id;
+    const host = extractHost(sender.tab?.url || '');
+    getSiteConfig(host).then(async (current) => {
+      const next = await saveSiteConfig(host, {
+        enabled: true,
+        autoMute: !current.autoMute
+      });
+      await broadcastConfigToTab(tabId, next, { fromShortcut: true, shortcutKind: 'mute' });
       sendResponse({ host, config: next });
     });
     return true;

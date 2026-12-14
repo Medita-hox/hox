@@ -27,6 +27,7 @@
   const nativeCreateElement = Document.prototype.createElement;
   const nativeAttachShadow = Element.prototype.attachShadow;
   const nativeHasFocus = Document.prototype.hasFocus;
+  const NativeAudio = typeof window.Audio === 'function' ? window.Audio : null;
 
   const nativePlaybackRateDesc = nativeGetOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate');
   const nativeDefaultPlaybackRateDesc = nativeGetOwnPropertyDescriptor(HTMLMediaElement.prototype, 'defaultPlaybackRate');
@@ -37,6 +38,10 @@
   const nativeReadyStateDesc = nativeGetOwnPropertyDescriptor(HTMLMediaElement.prototype, 'readyState');
   const nativeCurrentSrcDesc = nativeGetOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentSrc');
   const nativeSrcDesc = nativeGetOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+  const nativeMutedDesc = nativeGetOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
+  const nativePreservesPitchDesc =
+    nativeGetOwnPropertyDescriptor(HTMLMediaElement.prototype, 'preservesPitch') ||
+    nativeGetOwnPropertyDescriptor(HTMLMediaElement.prototype, 'webkitPreservesPitch');
   const nativePlay = HTMLMediaElement.prototype.play;
   const nativePause = HTMLMediaElement.prototype.pause;
   const nativeLoad = HTMLMediaElement.prototype.load;
@@ -52,6 +57,10 @@
   const nativeJSONParse = JSON.parse;
   const nativeJSONStringify = JSON.stringify;
   const NativeCustomEvent = CustomEvent;
+  const NativeEvent = Event;
+  const nativeSetInterval = window.setInterval.bind(window);
+  const nativeClearInterval = window.clearInterval.bind(window);
+  const nativeSetTimeout = window.setTimeout.bind(window);
 
   // --- Function.prototype.toString spoofing ---
   const spoofedToStringMap = new WeakMap();
@@ -85,6 +94,10 @@
     antiBlur: true,
     blockAutoPause: true,
     blockAutoRewind: true,
+    rewindOnEnd: true,
+    startFromZero: false,
+    autoMute: false,
+    showHud: true,
     debugLog: false
   };
 
@@ -100,6 +113,38 @@
   let lastInternalChangeAt = 0;
   let lastTrustedInputAt = 0;
   let lastSeekInputAt = 0;
+  let lastPlayCallAt = 0;
+  let syncTimerId = null;
+  let lastNotifiedVideoCount = -1;
+
+  // Strict allowlists for genuine user input events (prevents mousemove / native pause / ended from looking like manual clicks)
+  const USER_PAUSE_EVENT_TYPES = new Set([
+    'click',
+    'mousedown',
+    'mouseup',
+    'pointerdown',
+    'pointerup',
+    'touchstart',
+    'touchend',
+    'keydown',
+    'keyup'
+  ]);
+
+  const USER_SEEK_EVENT_TYPES = new Set([
+    'click',
+    'mousedown',
+    'mouseup',
+    'pointerdown',
+    'pointerup',
+    'pointermove',
+    'touchstart',
+    'touchend',
+    'touchmove',
+    'input',
+    'change',
+    'keydown',
+    'keyup'
+  ]);
 
   const NON_USER_EVENT_TYPES = new Set([
     'timeupdate',
@@ -108,7 +153,14 @@
     'seeked',
     'playing',
     'play',
+    'pause',
+    'ended',
     'progress',
+    'mousemove',
+    'mouseover',
+    'mouseout',
+    'mouseenter',
+    'mouseleave',
     'blur',
     'focusout',
     'visibilitychange',
@@ -125,11 +177,26 @@
     }
   }
 
-  function isCurrentEventTrustedUserAction() {
+  function isCurrentEventTrustedUserPause() {
     try {
       const ev = window.event;
       if (!ev || !ev.isTrusted) return false;
-      return !NON_USER_EVENT_TYPES.has(ev.type);
+      if (!USER_PAUSE_EVENT_TYPES.has(ev.type)) return false;
+      if (isOurOverlayEvent(ev)) return false;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isCurrentEventTrustedUserSeek() {
+    try {
+      const ev = window.event;
+      if (!ev || !ev.isTrusted) return false;
+      if (!USER_SEEK_EVENT_TYPES.has(ev.type)) return false;
+      if (ev.type === 'pointermove' && !ev.buttons) return false;
+      if (isOurOverlayEvent(ev)) return false;
+      return true;
     } catch (_) {
       return false;
     }
@@ -145,6 +212,13 @@
   const reportedRateMap = new WeakMap();
   const reportedDefaultRateMap = new WeakMap();
   const lastMediaSrcMap = new WeakMap();
+  const lastEndedHandledAtMap = new WeakMap();
+  const endRewindShieldUntilMap = new WeakMap();
+  const autoResumeHistoryMap = new WeakMap();
+  const internalPauseAllowedUntilMap = new WeakMap();
+  const handledPauseEvents = new WeakSet();
+  const startResetDoneSrcMap = new WeakMap();
+  const stallTrackerMap = new WeakMap();
 
   function setLastEvent(msg) {
     stats.lastEvent = msg;
@@ -205,6 +279,201 @@
     return (now - lastTrustedInputAt < windowMs) && (lastTrustedInputAt >= lastInternalChangeAt);
   }
 
+  function notifyVideoCountIfChanged() {
+    const list = collectAllMedia();
+    let visualVideoCount = 0;
+    for (let i = 0; i < list.length; i++) {
+      if ((list[i].tagName || '').toLowerCase() === 'video') {
+        visualVideoCount++;
+      }
+    }
+    if (visualVideoCount !== lastNotifiedVideoCount) {
+      lastNotifiedVideoCount = visualVideoCount;
+      sendStateReport(null);
+    }
+  }
+
+  function handleMediaEnded(event) {
+    const el = (event && event.target) || this;
+    if (!el || !(el instanceof HTMLMediaElement)) return;
+
+    const now = nativeDateNow();
+    const prevHandled = lastEndedHandledAtMap.get(el) || 0;
+    if (now - prevHandled < 400) return;
+    lastEndedHandledAtMap.set(el, now);
+
+    debugPrint(
+      `检测到媒体 ended 事件 (enabled=${state.enabled}, rewindOnEnd=${state.rewindOnEnd}, curr=${getNativeCurrentTime(el).toFixed(1)}s, dur=${getNativeDuration(el)})`
+    );
+
+    if (!state.enabled || !state.rewindOnEnd) return;
+
+    const endedSrc = getMediaSrc(el);
+    // Defer slightly so the page's own 'ended' handlers finish first
+    nativeSetTimeout(() => {
+      if (!state.enabled || !state.rewindOnEnd) return;
+      const currSrc = getMediaSrc(el);
+      if (endedSrc && currSrc && currSrc !== endedSrc) {
+        debugPrint('检测到已切换新视频源，跳过播完归零');
+        return;
+      }
+
+      const dur = getNativeDuration(el);
+      const curr = getNativeCurrentTime(el);
+      const ended = isMediaEnded(el);
+      const atEnd = ended || (Number.isFinite(dur) && dur > 0 && curr >= dur - 0.5);
+      if (!atEnd) return;
+
+      try {
+        internalPauseAllowedUntilMap.set(el, nativeDateNow() + 600);
+        endRewindShieldUntilMap.set(el, nativeDateNow() + 2500);
+        nativePause.call(el);
+        if (nativeCurrentTimeDesc?.set) {
+          nativeCurrentTimeDesc.set.call(el, 0);
+        } else {
+          el.currentTime = 0;
+        }
+        // Dispatch timeupdate so custom JS player progress bars redraw immediately at 00:00
+        try {
+          nativeDispatchEvent.call(el, new NativeEvent('timeupdate'));
+        } catch (_) {}
+        setLastEvent('播放完成，进度条已自动回到开头');
+        debugPrint('播放结束，已自动将进度条归零 (00:00)');
+        sendStateReport(null);
+      } catch (err) {
+        debugPrint('播完归零失败:', err?.message || err);
+      }
+    }, 150);
+  }
+
+  function handleNativePauseEvent(event) {
+    if (event && typeof event === 'object') {
+      if (handledPauseEvents.has(event)) return;
+      handledPauseEvents.add(event);
+    }
+    const el = (event && ((typeof event.composedPath === 'function' && event.composedPath()[0]) || event.target)) || this;
+    if (!el || !(el instanceof HTMLMediaElement)) return;
+
+    const now = nativeDateNow();
+    const ended = isMediaEnded(el);
+    const allowedUntil = internalPauseAllowedUntilMap.get(el) || 0;
+    const isInternalPause = now <= allowedUntil;
+    const recentClickAfterPlay =
+      (now - lastTrustedInputAt < 180) &&
+      (lastTrustedInputAt >= lastInternalChangeAt) &&
+      (lastTrustedInputAt > lastPlayCallAt);
+    const isUserTriggered = isCurrentEventTrustedUserPause() || recentClickAfterPlay;
+
+    if (state.debugLog) {
+      debugPrint(
+        `检测到原生 pause 事件 (rate=${getNativeRate(el)}x, time=${getNativeCurrentTime(el).toFixed(1)}/${getNativeDuration(el)}, readyState=${getNativeReadyState(el)}, ended=${ended}, userTriggered=${isUserTriggered}, internal=${isInternalPause}, frame=${location.hostname || location.protocol})`
+      );
+    }
+
+    if (!state.enabled || !state.blockAutoPause || ended || isInternalPause || isUserTriggered) {
+      return;
+    }
+
+    // Something paused the media bypassing HTMLMediaElement.prototype.pause (e.g., clean iframe prototype or native pause)
+    const rs = getNativeReadyState(el);
+    if (rs < 1 && !getMediaSrc(el)) return;
+
+    // Rate-limit auto-resume to max 5 times within 3s so we never spin on broken streams
+    const history = (autoResumeHistoryMap.get(el) || []).filter((ts) => now - ts < 3000);
+    if (history.length >= 5) {
+      setLastEvent(`底层连续暂停已达上限（请检查网络缓冲或降速重试）`);
+      debugPrint('3 秒内自动续播已达 5 次上限，暂停续播以避免死循环');
+      return;
+    }
+    history.push(now);
+    autoResumeHistoryMap.set(el, history);
+
+    stats.blockedPauses++;
+    setLastEvent('拦截底层暂停并自动续播');
+    debugPrint('检测到绕过 prototype.pause 的底层暂停，尝试自动续播...');
+    setNativeRate(el, state.rate);
+    if (state.autoMute) {
+      setNativeMuted(el, true);
+    }
+    safePlayWithAutoplayFallback(el);
+  }
+
+  function getNativeMuted(el) {
+    try {
+      return Boolean(nativeMutedDesc?.get ? nativeMutedDesc.get.call(el) : el.muted);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function setNativeMuted(el, muted) {
+    try {
+      const target = Boolean(muted);
+      if (nativeMutedDesc?.set) {
+        nativeMutedDesc.set.call(el, target);
+      } else {
+        el.muted = target;
+      }
+    } catch (_) {}
+  }
+
+  function safePlayWithAutoplayFallback(el) {
+    try {
+      const p = nativePlay.call(el);
+      if (p && typeof p.catch === 'function') {
+        p.catch((err) => {
+          // Chromium autoplay policy fallback: retry muted if NotAllowedError blocks unmuted play()
+          if (err && (err.name === 'NotAllowedError' || /user didn't interact/i.test(String(err.message || '')))) {
+            if (!getNativeMuted(el)) {
+              debugPrint('浏览器自动播放策略阻止了有声续播，自动静音后重试 play()');
+              setNativeMuted(el, true);
+              setLastEvent('静音兜底恢复播放（规避浏览器自动播放限制）');
+              try {
+                nativePlay.call(el)?.catch?.(() => {});
+              } catch (_) {}
+              return;
+            }
+          }
+          debugPrint('续播被拒绝:', err?.message || err);
+        });
+      }
+    } catch (_) {}
+  }
+
+  function seekToStart(el, reasonText) {
+    if (!el) return;
+    try {
+      endRewindShieldUntilMap.set(el, nativeDateNow() + 2500);
+      if (nativeCurrentTimeDesc?.set) {
+        nativeCurrentTimeDesc.set.call(el, 0);
+      } else {
+        el.currentTime = 0;
+      }
+      try {
+        nativeDispatchEvent.call(el, new NativeEvent('timeupdate'));
+      } catch (_) {}
+      if (reasonText) {
+        setLastEvent(reasonText);
+        debugPrint(reasonText);
+      }
+    } catch (err) {
+      debugPrint('重置到开头失败:', err?.message || err);
+    }
+  }
+
+  function maybeResetOnInitialStart(el) {
+    if (!state.enabled || !state.startFromZero) return;
+    const src = getMediaSrc(el) || '__default_src__';
+    if (startResetDoneSrcMap.get(el) === src) return;
+    const rs = getNativeReadyState(el);
+    if (rs < 1) return;
+    startResetDoneSrcMap.set(el, src);
+    const curr = getNativeCurrentTime(el);
+    if (curr > 0.5) {
+      seekToStart(el, '起播自动从头播放 (00:00)');
+    }
+  }
+
   function registerMedia(el) {
     if (!el || !(el instanceof HTMLMediaElement)) return;
     const src = getMediaSrc(el);
@@ -213,6 +482,8 @@
     }
     if (!seenMedia.has(el)) {
       seenMedia.add(el);
+      nativeAddEventListener.call(el, 'ended', handleMediaEnded);
+      nativeAddEventListener.call(el, 'pause', handleNativePauseEvent);
       if (typeof WeakRef === 'function') {
         mediaRefs.add(new WeakRef(el));
       } else {
@@ -293,10 +564,21 @@
     }
   }
 
+  function ensurePreservesPitch(el) {
+    try {
+      if (nativePreservesPitchDesc?.set) {
+        nativePreservesPitchDesc.set.call(el, true);
+      } else if ('preservesPitch' in el) {
+        el.preservesPitch = true;
+      }
+    } catch (_) {}
+  }
+
   function setNativeRate(el, rate) {
     if (!el || !nativePlaybackRateDesc?.set) return;
-    const clamped = Math.min(16, Math.max(0.1, Number(rate) || 1));
+    const clamped = Math.min(16, Math.max(0.0625, Number(rate) || 1));
     try {
+      ensurePreservesPitch(el);
       const current = nativePlaybackRateDesc.get.call(el);
       const currentDef = nativeDefaultPlaybackRateDesc?.get ? nativeDefaultPlaybackRateDesc.get.call(el) : clamped;
       if (nativeMathAbs(current - clamped) > 0.0005 || nativeMathAbs(currentDef - clamped) > 0.0005) {
@@ -314,6 +596,9 @@
     registerMedia(el);
     if (state.enabled) {
       setNativeRate(el, state.rate);
+      if (state.autoMute && !getNativeMuted(el)) {
+        setNativeMuted(el, true);
+      }
     } else {
       const expected = reportedRateMap.get(el) ?? 1;
       setNativeRate(el, expected);
@@ -329,6 +614,57 @@
       applyRateToMedia(list[i]);
     }
     return list;
+  }
+
+  // Only run periodic sync timer when enabled (zero idle CPU on untouched sites)
+  function updateSyncTimer() {
+    if (state.enabled && syncTimerId === null) {
+      syncTimerId = nativeSetInterval(() => {
+        if (!state.enabled) {
+          nativeClearInterval(syncTimerId);
+          syncTimerId = null;
+          return;
+        }
+        const list = collectAllMedia();
+        const now = nativeDateNow();
+        for (let i = 0; i < list.length; i++) {
+          const el = list[i];
+          const actual = getNativeRate(el);
+          if (nativeMathAbs(actual - state.rate) > 0.001) {
+            setNativeRate(el, state.rate);
+          }
+          if (state.autoMute && !getNativeMuted(el)) {
+            setNativeMuted(el, true);
+          }
+
+          // Gentle stall watchdog: if playing (!paused && !ended) but stuck at same currentTime > 4.5s, nudge play()
+          try {
+            const paused = nativePausedDesc?.get ? nativePausedDesc.get.call(el) : el.paused;
+            const ended = isMediaEnded(el);
+            const rs = getNativeReadyState(el);
+            const curr = getNativeCurrentTime(el);
+            if (!paused && !ended && rs >= 2) {
+              const prev = stallTrackerMap.get(el);
+              if (prev && nativeMathAbs(prev.time - curr) < 0.01) {
+                if (now - prev.since > 4500 && now - prev.lastNudge > 6000) {
+                  prev.lastNudge = now;
+                  debugPrint(`检测到播放卡死在 ${curr.toFixed(1)}s 超过 4.5s，尝试温和恢复播放`);
+                  setLastEvent(`检测到缓冲假死 (${curr.toFixed(1)}s)，已尝试恢复`);
+                  safePlayWithAutoplayFallback(el);
+                }
+              } else {
+                stallTrackerMap.set(el, { time: curr, since: now, lastNudge: prev?.lastNudge || 0 });
+              }
+            } else {
+              stallTrackerMap.delete(el);
+            }
+          } catch (_) {}
+        }
+      }, 1200);
+    } else if (!state.enabled && syncTimerId !== null) {
+      nativeClearInterval(syncTimerId);
+      syncTimerId = null;
+    }
   }
 
   function shouldBlockRateChange() {
@@ -455,10 +791,13 @@
   function shouldBlockBackwardSeek(el, targetTime) {
     if (!state.enabled || !state.blockAutoRewind) return false;
     if (!Number.isFinite(targetTime)) return false;
-    if (isMediaEnded(el)) return false;
+
+    const ended = isMediaEnded(el);
+    // When video naturally ended, allow clean reset to 00:00, but STILL block mid-video rewinds (e.g. 320s -> 247s)!
+    if (ended && targetTime <= 0.5) return false;
 
     const readyState = getNativeReadyState(el);
-    if (readyState < 2) return false;
+    if (readyState < 2 && !ended) return false;
 
     const actualNow = getNativeCurrentTime(el);
     if (actualNow <= 0.5) return false;
@@ -466,14 +805,14 @@
     // Only block backward jumps larger than 0.25s (allows HLS/DASH forward gap-skips & micro-sync)
     if (targetTime >= actualNow - 0.25) return false;
 
-    // Never allow anti-cheat callbacks inside timeupdate / seeking / ratechange / blur to rewind
+    // Never allow anti-cheat callbacks inside timeupdate / seeking / ratechange / mousemove / blur to rewind
     const evType = getCurrentEventType();
     if (evType && NON_USER_EVENT_TYPES.has(evType)) {
       return true;
     }
 
     // Allow direct trusted user click/drag/seek-key actions
-    if (isCurrentEventTrustedUserAction()) return false;
+    if (isCurrentEventTrustedUserSeek()) return false;
     const now = nativeDateNow();
     if ((now - lastSeekInputAt < 180) && (lastSeekInputAt >= lastInternalChangeAt)) return false;
 
@@ -490,6 +829,13 @@
       registerMedia(this);
       const numeric = Number(val);
       const actualNow = getNativeCurrentTime(this);
+
+      // Prevent page scripts from snapping currentTime back to end right after our end-rewind to 0
+      const endShieldUntil = endRewindShieldUntilMap.get(this) || 0;
+      if (nativeDateNow() <= endShieldUntil && actualNow < 1 && Number.isFinite(numeric) && numeric > 1 && !isCurrentEventTrustedUserSeek()) {
+        debugPrint(`拦截播完归零后的进度拉回: 0s → ${numeric.toFixed(1)}s`);
+        return val;
+      }
 
       if (shouldBlockBackwardSeek(this, numeric)) {
         stats.blockedRewinds++;
@@ -523,6 +869,13 @@
       const numeric = Number(val);
       const actualNow = getNativeCurrentTime(this);
 
+      // Prevent page scripts from snapping currentTime back to end right after our end-rewind to 0
+      const endShieldUntil = endRewindShieldUntilMap.get(this) || 0;
+      if (nativeDateNow() <= endShieldUntil && actualNow < 1 && Number.isFinite(numeric) && numeric > 1 && !isCurrentEventTrustedUserSeek()) {
+        debugPrint(`拦截播完归零后的进度拉回: 0s → ${numeric.toFixed(1)}s`);
+        return val;
+      }
+
       if (shouldBlockBackwardSeek(this, numeric)) {
         stats.blockedRewinds++;
         const msg = `拦截 fastSeek 回退: ${actualNow.toFixed(1)}s → ${numeric.toFixed(1)}s`;
@@ -549,9 +902,15 @@
   // --- 3. Hook HTMLMediaElement.prototype.play / pause / load ---
   const hookedPlay = markAsNative(function play() {
     registerMedia(this);
+    lastPlayCallAt = nativeDateNow();
     if (state.enabled) {
       setNativeRate(this, state.rate);
+      if (state.autoMute) {
+        setNativeMuted(this, true);
+      }
+      maybeResetOnInitialStart(this);
     }
+    notifyVideoCountIfChanged();
     return nativePlay.apply(this, arguments);
   }, 'play');
 
@@ -561,7 +920,13 @@
     const isEnded = isMediaEnded(this);
     const evType = getCurrentEventType();
     const inAntiCheatEvent = Boolean(evType && NON_USER_EVENT_TYPES.has(evType));
-    const isUserTriggered = !inAntiCheatEvent && (isCurrentEventTrustedUserAction() || isUserRecentInteraction(550));
+    // Tighten async fallback window to 120ms and ensure the click that triggered play()
+    // cannot authorize a subsequent timer-based anti-cheat pause()!
+    const recentClickAfterPlay =
+      (now - lastTrustedInputAt < 120) &&
+      (lastTrustedInputAt >= lastInternalChangeAt) &&
+      (lastTrustedInputAt > lastPlayCallAt);
+    const isUserTriggered = !inAntiCheatEvent && (isCurrentEventTrustedUserPause() || recentClickAfterPlay);
 
     if (state.debugLog) {
       debugPrint(`video.pause() 被调用 (用户手动触发=${isUserTriggered}, event=${evType || 'timer/async'}, ended=${isEnded})`);
@@ -585,6 +950,8 @@
       }
     }
 
+    // Mark legitimate user/ended pause so handleNativePauseEvent doesn't auto-resume it
+    internalPauseAllowedUntilMap.set(this, now + 400);
     return nativePause.apply(this, arguments);
   }, 'pause');
 
@@ -598,9 +965,8 @@
     const now = nativeDateNow();
     const isUserTriggered =
       !(evType && NON_USER_EVENT_TYPES.has(evType)) &&
-      (isCurrentEventTrustedUserAction() || ((now - lastSeekInputAt < 180) && (lastSeekInputAt >= lastInternalChangeAt)));
+      (isCurrentEventTrustedUserSeek() || ((now - lastSeekInputAt < 180) && (lastSeekInputAt >= lastInternalChangeAt)));
 
-    // Block script-triggered video.load() reloading the EXACT same playing video from 0
     if (
       state.enabled &&
       state.blockAutoRewind &&
@@ -721,7 +1087,7 @@
     });
   } catch (_) {}
 
-  // --- 5. Hook IDL event handler properties (onratechange, onblur, onvisibilitychange) ---
+  // --- 5. Hook IDL event handler properties ---
   function hookIdlEventProperty(protoOrObj, propName, eventType) {
     const desc = nativeGetOwnPropertyDescriptor(protoOrObj, propName);
     if (desc && !desc.configurable) return;
@@ -765,6 +1131,7 @@
 
   hookIdlEventProperty(HTMLMediaElement.prototype, 'onratechange', 'ratechange');
   hookIdlEventProperty(window, 'onblur', 'blur');
+  hookIdlEventProperty(window, 'onpagehide', 'pagehide');
   hookIdlEventProperty(Document.prototype, 'onvisibilitychange', 'visibilitychange');
   hookIdlEventProperty(Document.prototype, 'onwebkitvisibilitychange', 'webkitvisibilitychange');
 
@@ -826,7 +1193,7 @@
     } catch (_) {}
   }
 
-  // --- 8. Discover dynamically created media elements & closed Shadow DOMs ---
+  // --- 8. Discover dynamically created media elements, new Audio(), & closed Shadow DOMs ---
   const hookedCreateElement = markAsNative(function createElement(tagName) {
     const el = nativeCreateElement.apply(this, arguments);
     if (typeof tagName === 'string') {
@@ -835,6 +1202,9 @@
         registerMedia(el);
         if (state.enabled) {
           setNativeRate(el, state.rate);
+        }
+        if (lower === 'video') {
+          notifyVideoCountIfChanged();
         }
       }
     }
@@ -848,6 +1218,25 @@
       configurable: true
     });
   } catch (_) {}
+
+  if (NativeAudio) {
+    const HookedAudio = markAsNative(function Audio(src) {
+      const instance = arguments.length > 0 ? new NativeAudio(src) : new NativeAudio();
+      registerMedia(instance);
+      if (state.enabled) {
+        setNativeRate(instance, state.rate);
+      }
+      return instance;
+    }, 'Audio');
+    HookedAudio.prototype = NativeAudio.prototype;
+    try {
+      nativeDefineProperty(window, 'Audio', {
+        value: HookedAudio,
+        writable: true,
+        configurable: true
+      });
+    } catch (_) {}
+  }
 
   if (typeof nativeAttachShadow === 'function') {
     const hookedAttachShadow = markAsNative(function attachShadow() {
@@ -864,11 +1253,29 @@
     } catch (_) {}
   }
 
-  // --- 9. Track trusted user interaction (so manual pause & manual seeking always work) ---
+  // --- 9. Track trusted user interaction (ignoring our own in-page HUD clicks) ---
+  function isOurOverlayEvent(event) {
+    try {
+      if (event?.target?.id === '__stealth_speed_mini_hud__' || event?.target?.id === '__stealth_speed_toast_host__') {
+        return true;
+      }
+      if (typeof event?.composedPath === 'function') {
+        const path = event.composedPath();
+        for (let i = 0; i < path.length; i++) {
+          const id = path[i]?.id;
+          if (id === '__stealth_speed_mini_hud__' || id === '__stealth_speed_toast_host__') {
+            return true;
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
   const pointerEvents = ['pointerdown', 'mousedown', 'mouseup', 'click', 'touchstart', 'input', 'change'];
   for (let i = 0; i < pointerEvents.length; i++) {
     nativeAddEventListener.call(window, pointerEvents[i], (event) => {
-      if (event && event.isTrusted) {
+      if (event && event.isTrusted && !isOurOverlayEvent(event)) {
         const now = nativeDateNow();
         lastTrustedInputAt = now;
         lastSeekInputAt = now;
@@ -876,9 +1283,8 @@
     }, true);
   }
 
-  // Track active pointer drag (e.g., dragging a custom seek bar)
   nativeAddEventListener.call(window, 'pointermove', (event) => {
-    if (event && event.isTrusted && event.buttons) {
+    if (event && event.isTrusted && event.buttons && !isOurOverlayEvent(event)) {
       const now = nativeDateNow();
       lastTrustedInputAt = now;
       lastSeekInputAt = now;
@@ -901,7 +1307,10 @@
         event.code === 'BracketLeft' ||
         event.code === 'BracketRight' ||
         event.code === 'Backslash' ||
-        event.code === 'KeyP'
+        event.code === 'KeyP' ||
+        event.code === 'KeyH' ||
+        event.code === 'KeyM' ||
+        event.code === 'Digit0'
       )
     ) {
       return;
@@ -913,7 +1322,7 @@
     }
   }, true);
 
-  // --- 10. Auto-sync speed when media starts loading/playing ---
+  // --- 10. Auto-sync speed & diagnose buffering stalls at high speeds (e.g. 16x) ---
   const mediaLifecycleEvents = ['loadedmetadata', 'loadeddata', 'canplay', 'play', 'playing'];
   for (let i = 0; i < mediaLifecycleEvents.length; i++) {
     nativeAddEventListener.call(window, mediaLifecycleEvents[i], (event) => {
@@ -922,42 +1331,106 @@
         registerMedia(target);
         if (state.enabled) {
           setNativeRate(target, state.rate);
+          if (state.autoMute) {
+            setNativeMuted(target, true);
+          }
+          if (event.type === 'play' || event.type === 'playing' || event.type === 'loadedmetadata') {
+            maybeResetOnInitialStart(target);
+          }
         }
+        notifyVideoCountIfChanged();
       }
     }, true);
   }
 
-  setInterval(() => {
-    if (!state.enabled) return;
-    const list = collectAllMedia();
-    for (let i = 0; i < list.length; i++) {
-      const actual = getNativeRate(list[i]);
-      if (nativeMathAbs(actual - state.rate) > 0.001) {
-        setNativeRate(list[i], state.rate);
+  const stallEvents = ['waiting', 'stalled', 'error', 'emptied', 'abort'];
+  for (let i = 0; i < stallEvents.length; i++) {
+    nativeAddEventListener.call(window, stallEvents[i], (event) => {
+      const target = (typeof event.composedPath === 'function' && event.composedPath()[0]) || event.target;
+      if (target instanceof HTMLMediaElement && state.enabled) {
+        if ((event.type === 'waiting' || event.type === 'stalled') && state.rate >= 4) {
+          setLastEvent(`缓冲加载中（${state.rate}x 速率可能超出当前网速/解码缓冲）`);
+        }
+        debugPrint(`媒体触发 ${event.type} 事件 (rate=${state.rate}x, time=${getNativeCurrentTime(target).toFixed(1)}s, readyState=${getNativeReadyState(target)})`);
       }
-    }
-  }, 1200);
+    }, true);
+  }
 
-  // --- 11. Bridge communication with ISOLATED world ---
+  // Capture-phase fallback for ended & pause in case a video was never registered beforehand
+  nativeAddEventListener.call(window, 'ended', (event) => {
+    const target = (typeof event.composedPath === 'function' && event.composedPath()[0]) || event.target;
+    if (target instanceof HTMLMediaElement) {
+      registerMedia(target);
+      handleMediaEnded({ target });
+    }
+  }, true);
+
+  nativeAddEventListener.call(window, 'pause', (event) => {
+    const target = (typeof event.composedPath === 'function' && event.composedPath()[0]) || event.target;
+    if (target instanceof HTMLMediaElement) {
+      registerMedia(target);
+      handleNativePauseEvent(event);
+    }
+  }, true);
+
+  // --- 11. Picture-in-Picture helper ---
+  async function togglePictureInPicture() {
+    try {
+      if (document.pictureInPictureElement && typeof document.exitPictureInPicture === 'function') {
+        await document.exitPictureInPicture();
+        return;
+      }
+      const list = collectAllMedia().filter((el) => (el.tagName || '').toLowerCase() === 'video');
+      if (list.length === 0) return;
+      // Prefer currently playing video, otherwise largest/first ready video
+      let best = list.find((el) => {
+        try {
+          const paused = nativePausedDesc?.get ? nativePausedDesc.get.call(el) : el.paused;
+          return !paused && getNativeReadyState(el) > 0;
+        } catch (_) {
+          return false;
+        }
+      }) || list.find((el) => getNativeReadyState(el) > 0) || list[0];
+
+      if (!best || typeof best.requestPictureInPicture !== 'function') return;
+      try {
+        best.disablePictureInPicture = false;
+        best.removeAttribute?.('disablePictureInPicture');
+        best.removeAttribute?.('disablepictureinpicture');
+      } catch (_) {}
+      await best.requestPictureInPicture();
+    } catch (err) {
+      debugPrint('画中画切换失败:', err?.message || err);
+    }
+  }
+
+  // --- 12. Bridge communication with ISOLATED world ---
   function buildReport() {
     const mediaList = collectAllMedia();
+    let visualVideoCount = 0;
     let playingCount = 0;
     let actualRate = null;
     let reportedRate = null;
     let currentTime = null;
     let duration = null;
+    let anyMuted = false;
 
     for (let i = 0; i < mediaList.length; i++) {
       const el = mediaList[i];
+      if ((el.tagName || '').toLowerCase() === 'video') {
+        visualVideoCount++;
+      }
       try {
         const paused = nativePausedDesc?.get ? nativePausedDesc.get.call(el) : el.paused;
         const ended = isMediaEnded(el);
+        if (getNativeMuted(el)) anyMuted = true;
         if (!paused && !ended) {
           playingCount++;
           actualRate = getNativeRate(el);
           reportedRate = reportedRateMap.get(el) ?? 1;
           currentTime = getNativeCurrentTime(el);
           duration = getNativeDuration(el);
+          anyMuted = getNativeMuted(el);
         }
       } catch (_) {}
     }
@@ -967,17 +1440,21 @@
       reportedRate = reportedRateMap.get(mediaList[0]) ?? 1;
       currentTime = getNativeCurrentTime(mediaList[0]);
       duration = getNativeDuration(mediaList[0]);
+      anyMuted = getNativeMuted(mediaList[0]);
     }
 
     return {
       isTopFrame: window === window.top,
       frameHost: location.hostname || location.protocol,
       videoCount: mediaList.length,
+      visualVideoCount,
       playingCount,
       actualRate,
       reportedRate,
       currentTime: Number.isFinite(currentTime) ? currentTime : null,
       duration: Number.isFinite(duration) ? duration : null,
+      muted: anyMuted,
+      inPip: Boolean(document.pictureInPictureElement),
       config: { ...state },
       stats: { ...stats }
     };
@@ -1010,15 +1487,32 @@
       const prevEnabled = state.enabled;
       state.enabled = Boolean(cmd.config.enabled);
       const parsedRate = Number(cmd.config.rate);
-      state.rate = Number.isFinite(parsedRate) ? Math.min(16, Math.max(0.1, parsedRate)) : 1.0;
+      state.rate = Number.isFinite(parsedRate) ? Math.min(16, Math.max(0.0625, parsedRate)) : 1.0;
       state.stealth = cmd.config.stealth !== false;
       state.antiBlur = cmd.config.antiBlur !== false;
       state.blockAutoPause = cmd.config.blockAutoPause !== false;
       state.blockAutoRewind = cmd.config.blockAutoRewind !== false;
+      state.rewindOnEnd = cmd.config.rewindOnEnd !== false;
+      state.startFromZero = Boolean(cmd.config.startFromZero);
+      const prevAutoMute = state.autoMute;
+      state.autoMute = Boolean(cmd.config.autoMute);
+      state.showHud = cmd.config.showHud !== false;
       state.debugLog = Boolean(cmd.config.debugLog);
 
       const rateChanged = prevEnabled !== state.enabled || nativeMathAbs(prevRate - state.rate) > 0.001;
-      syncAllMedia(rateChanged);
+      const synced = syncAllMedia(rateChanged);
+      if (prevAutoMute !== state.autoMute && !state.autoMute) {
+        // Unmute media when user explicitly toggles autoMute OFF
+        for (let i = 0; i < synced.length; i++) {
+          setNativeMuted(synced[i], false);
+        }
+      }
+      updateSyncTimer();
+      if (state.debugLog) {
+        debugPrint(
+          `配置已生效 [frame=${window === window.top ? 'TOP' : 'IFRAME'} ${location.hostname || location.protocol}]: enabled=${state.enabled}, rate=${state.rate}x, videos=${synced.length}, autoMute=${state.autoMute}, rewindOnEnd=${state.rewindOnEnd}, startFromZero=${state.startFromZero}`
+        );
+      }
       sendStateReport(cmd.requestId);
       return;
     }
@@ -1035,11 +1529,27 @@
         try {
           const rs = getNativeReadyState(el);
           if (rs > 0 || getMediaSrc(el)) {
-            nativePlay.call(el).catch?.(() => {});
+            safePlayWithAutoplayFallback(el);
           }
         } catch (_) {}
       }
       sendStateReport(cmd.requestId);
+      return;
+    }
+
+    if (cmd.type === 'REWIND_TO_START') {
+      const list = collectAllMedia();
+      for (let i = 0; i < list.length; i++) {
+        seekToStart(list[i], '已手动将进度条回到开头 (00:00)');
+      }
+      sendStateReport(cmd.requestId);
+      return;
+    }
+
+    if (cmd.type === 'TOGGLE_PIP') {
+      togglePictureInPicture().finally(() => {
+        sendStateReport(cmd.requestId);
+      });
     }
   });
 

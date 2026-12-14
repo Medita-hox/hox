@@ -6,6 +6,7 @@
     toggleEnabled: document.getElementById('toggleEnabled'),
     unsupportedNotice: document.getElementById('unsupportedNotice'),
     reloadNotice: document.getElementById('reloadNotice'),
+    btnReloadTab: document.getElementById('btnReloadTab'),
     mainControls: document.getElementById('mainControls'),
     rateInput: document.getElementById('rateInput'),
     rateSlider: document.getElementById('rateSlider'),
@@ -16,6 +17,10 @@
     toggleBlockAutoRewind: document.getElementById('toggleBlockAutoRewind'),
     toggleAntiBlur: document.getElementById('toggleAntiBlur'),
     toggleBlockAutoPause: document.getElementById('toggleBlockAutoPause'),
+    toggleRewindOnEnd: document.getElementById('toggleRewindOnEnd'),
+    toggleStartFromZero: document.getElementById('toggleStartFromZero'),
+    toggleAutoMute: document.getElementById('toggleAutoMute'),
+    toggleShowHud: document.getElementById('toggleShowHud'),
     toggleDebugLog: document.getElementById('toggleDebugLog'),
     videoSummary: document.getElementById('videoSummary'),
     lastEventBar: document.getElementById('lastEventBar'),
@@ -25,22 +30,49 @@
     statPauses: document.getElementById('statPauses'),
     statBlur: document.getElementById('statBlur'),
     btnForcePlay: document.getElementById('btnForcePlay'),
+    btnRewindZero: document.getElementById('btnRewindZero'),
+    btnTogglePip: document.getElementById('btnTogglePip'),
     btnResetSite: document.getElementById('btnResetSite')
   };
 
   let activeTab = null;
   let currentHost = '';
+  let pollTimer = null;
   let currentConfig = {
     enabled: false,
     rate: 1.0,
+    lastActiveRate: 2.0,
     stealth: true,
     antiBlur: true,
     blockAutoPause: true,
     blockAutoRewind: true,
+    rewindOnEnd: true,
+    startFromZero: false,
+    autoMute: false,
+    showHud: true,
     debugLog: false
   };
 
   const frameReports = new Map();
+
+  // Piecewise slider: [0..70] -> [0.25x..4.0x] fine precision, [70..100] -> [4.0x..16.0x]
+  function sliderPosToRate(pos) {
+    const p = Math.min(100, Math.max(0, Number(pos) || 0));
+    if (p <= 70) {
+      const raw = 0.25 + (p / 70) * (4.0 - 0.25);
+      return Math.round(raw * 20) / 20; // 0.05x step
+    }
+    const raw = 4.0 + ((p - 70) / 30) * (16.0 - 4.0);
+    return Math.round(raw * 4) / 4; // 0.25x step
+  }
+
+  function rateToSliderPos(rate) {
+    const r = Math.min(16, Math.max(0.25, Number(rate) || 1));
+    if (r <= 4.0) {
+      return ((r - 0.25) / (4.0 - 0.25)) * 70;
+    }
+    return 70 + ((r - 4.0) / (16.0 - 4.0)) * 30;
+  }
 
   function formatRate(val) {
     const num = Number(val);
@@ -60,11 +92,15 @@
     currentConfig = { ...currentConfig, ...cfg };
     els.toggleEnabled.checked = Boolean(currentConfig.enabled);
     els.rateInput.value = formatRate(currentConfig.rate);
-    els.rateSlider.value = String(Math.min(4, Math.max(0.25, currentConfig.rate)));
+    els.rateSlider.value = String(rateToSliderPos(currentConfig.rate));
     els.toggleStealth.checked = Boolean(currentConfig.stealth);
     els.toggleBlockAutoRewind.checked = currentConfig.blockAutoRewind !== false;
     els.toggleAntiBlur.checked = Boolean(currentConfig.antiBlur);
     els.toggleBlockAutoPause.checked = currentConfig.blockAutoPause !== false;
+    els.toggleRewindOnEnd.checked = currentConfig.rewindOnEnd !== false;
+    els.toggleStartFromZero.checked = Boolean(currentConfig.startFromZero);
+    els.toggleAutoMute.checked = Boolean(currentConfig.autoMute);
+    els.toggleShowHud.checked = currentConfig.showHud !== false;
     els.toggleDebugLog.checked = Boolean(currentConfig.debugLog);
 
     els.presetButtons.forEach((btn) => {
@@ -86,10 +122,12 @@
     let sampleTime = null;
     let sampleDuration = null;
     let latestEvent = '';
+    let anyInPip = false;
 
     for (const report of frameReports.values()) {
       totalVideos += report.videoCount || 0;
       totalPlaying += report.playingCount || 0;
+      if (report.inPip) anyInPip = true;
       if (report.stats) {
         blockedRateChange += report.stats.blockedRateChange || 0;
         blockedResets += report.stats.blockedResets || 0;
@@ -116,6 +154,8 @@
       els.videoSummary.classList.remove('detected');
       els.videoSummary.textContent = '已连接，暂未发现视频';
     }
+
+    els.btnTogglePip.textContent = anyInPip ? '⧉ 退出画中画' : '⧉ 画中画';
 
     if (latestEvent) {
       els.lastEventBar.textContent = `最近拦截：${latestEvent}`;
@@ -165,7 +205,7 @@
   function setSpeed(nextRate) {
     const num = Number(nextRate);
     if (!Number.isFinite(num)) return;
-    const clamped = Math.min(16, Math.max(0.1, Math.round(num * 100) / 100));
+    const clamped = Math.min(16, Math.max(0.0625, Math.round(num * 100) / 100));
     updateConfig({
       enabled: true,
       rate: clamped
@@ -181,16 +221,25 @@
     renderAggregatedStats();
   });
 
+  els.btnReloadTab.addEventListener('click', () => {
+    if (!activeTab?.id) return;
+    chrome.tabs.reload(activeTab.id).then(() => {
+      els.videoSummary.textContent = '正在刷新网页...';
+      setTimeout(requestFrameReports, 1200);
+    }).catch(() => {});
+  });
+
   els.toggleEnabled.addEventListener('change', () => {
     updateConfig({ enabled: els.toggleEnabled.checked });
   });
 
   els.rateSlider.addEventListener('input', () => {
-    els.rateInput.value = formatRate(els.rateSlider.value);
+    const mapped = sliderPosToRate(els.rateSlider.value);
+    els.rateInput.value = formatRate(mapped);
   });
 
   els.rateSlider.addEventListener('change', () => {
-    setSpeed(els.rateSlider.value);
+    setSpeed(sliderPosToRate(els.rateSlider.value));
   });
 
   els.rateInput.addEventListener('change', () => {
@@ -205,12 +254,14 @@
 
   els.btnDecrease.addEventListener('click', () => {
     const base = currentConfig.enabled ? currentConfig.rate : 1.0;
-    setSpeed(Math.max(0.25, base - 0.25));
+    const step = base > 4 ? 0.5 : 0.25;
+    setSpeed(Math.max(0.25, base - step));
   });
 
   els.btnIncrease.addEventListener('click', () => {
     const base = currentConfig.enabled ? currentConfig.rate : 1.0;
-    setSpeed(Math.min(16, base + 0.25));
+    const step = base >= 4 ? 0.5 : 0.25;
+    setSpeed(Math.min(16, base + step));
   });
 
   els.presetButtons.forEach((btn) => {
@@ -235,6 +286,22 @@
     updateConfig({ enabled: true, blockAutoPause: els.toggleBlockAutoPause.checked });
   });
 
+  els.toggleRewindOnEnd.addEventListener('change', () => {
+    updateConfig({ enabled: true, rewindOnEnd: els.toggleRewindOnEnd.checked });
+  });
+
+  els.toggleStartFromZero.addEventListener('change', () => {
+    updateConfig({ enabled: true, startFromZero: els.toggleStartFromZero.checked });
+  });
+
+  els.toggleAutoMute.addEventListener('change', () => {
+    updateConfig({ enabled: true, autoMute: els.toggleAutoMute.checked });
+  });
+
+  els.toggleShowHud.addEventListener('change', () => {
+    updateConfig({ showHud: els.toggleShowHud.checked });
+  });
+
   els.toggleDebugLog.addEventListener('change', () => {
     updateConfig({ enabled: true, debugLog: els.toggleDebugLog.checked });
   });
@@ -243,6 +310,18 @@
     if (!activeTab?.id) return;
     chrome.tabs.sendMessage(activeTab.id, { type: 'FORCE_PLAY' }).catch(() => {});
     setTimeout(requestFrameReports, 200);
+  });
+
+  els.btnRewindZero.addEventListener('click', () => {
+    if (!activeTab?.id) return;
+    chrome.tabs.sendMessage(activeTab.id, { type: 'REWIND_TO_START' }).catch(() => {});
+    setTimeout(requestFrameReports, 150);
+  });
+
+  els.btnTogglePip.addEventListener('click', () => {
+    if (!activeTab?.id) return;
+    chrome.tabs.sendMessage(activeTab.id, { type: 'TOGGLE_PIP' }).catch(() => {});
+    setTimeout(requestFrameReports, 250);
   });
 
   els.btnResetSite.addEventListener('click', () => {
@@ -262,6 +341,10 @@
         }
       }
     );
+  });
+
+  window.addEventListener('unload', () => {
+    if (pollTimer !== null) clearInterval(pollTimer);
   });
 
   async function init() {
@@ -286,7 +369,7 @@
           renderConfig(res.config);
         }
         requestFrameReports();
-        setInterval(requestFrameReports, 1000);
+        pollTimer = setInterval(requestFrameReports, 1000);
       }
     );
   }

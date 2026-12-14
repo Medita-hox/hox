@@ -12,7 +12,7 @@
       <div class="brand">
         <div class="logo">⚡</div>
         <div class="brand-text">
-          <h1>网页倍速助手</h1>
+          <h1>网页倍速助手 <span class="ver">v1.3</span></h1>
           <div id="siteHost" class="site-host">读取当前页面...</div>
         </div>
       </div>
@@ -26,34 +26,37 @@
       当前页面属于浏览器内置页面，无法注入倍速控制脚本。请切换到目标学习/视频网页后再打开插件。
     </div>
 
-    <div id="reloadNotice" class="notice hidden">
-      ⚠️ 尚未连接到当前网页脚本（安装或更新插件后旧标签页不会自动注入）。请先按 <strong>F5 刷新网页</strong> 后再使用！
+    <div id="reloadNotice" class="notice reload-notice hidden">
+      <span>⚠️ 尚未连接到当前网页脚本（安装或更新后需刷新旧标签页）。</span>
+      <button id="btnReloadTab" class="mini-reload-btn">🔄 立即刷新</button>
     </div>
 
     <main id="mainControls">
       <section class="card speed-card">
         <div class="speed-header">
-          <span class="section-label">播放倍速</span>
+          <span class="section-label">播放倍速 (0.1x ~ 16x)</span>
           <div class="speed-readout-wrap">
             <button id="btnDecrease" class="step-btn" title="减速 0.25x">−</button>
             <div class="speed-input-box">
-              <input type="number" id="rateInput" min="0.1" max="16" step="0.05" value="1.00">
+              <input type="number" id="rateInput" min="0.0625" max="16" step="0.05" value="1.00">
               <span>x</span>
             </div>
             <button id="btnIncrease" class="step-btn" title="加速 0.25x">+</button>
           </div>
         </div>
 
-        <input type="range" id="rateSlider" min="0.25" max="4" step="0.05" value="1">
+        <input type="range" id="rateSlider" min="0" max="100" step="0.5" value="14">
         <div class="slider-marks">
           <span>0.25x</span>
-          <span>1.0x</span>
-          <span>2.0x</span>
-          <span>3.0x</span>
-          <span>4.0x</span>
+          <span>1x</span>
+          <span>2x</span>
+          <span>4x</span>
+          <span>8x</span>
+          <span>16x</span>
         </div>
 
-        <div class="presets" id="presetButtons">
+        <div class="presets ten-grid" id="presetButtons">
+          <button data-rate="0.75">0.75x</button>
           <button data-rate="1">1.0x</button>
           <button data-rate="1.25">1.25x</button>
           <button data-rate="1.5">1.5x</button>
@@ -61,11 +64,13 @@
           <button data-rate="2.5">2.5x</button>
           <button data-rate="3">3.0x</button>
           <button data-rate="4">4.0x</button>
+          <button data-rate="8">8.0x</button>
+          <button data-rate="16">16x</button>
         </div>
       </section>
 
       <section class="card toggles-card">
-        <div class="section-label">防检测与防回退策略</div>
+        <div class="section-label">防检测与控制策略</div>
 
         <div class="toggle-row">
           <div class="toggle-info">
@@ -81,7 +86,7 @@
         <div class="toggle-row">
           <div class="toggle-info">
             <div class="toggle-title">防强制回退进度 <span class="tag recommended">推荐</span></div>
-            <div class="toggle-desc">拦截脚本强制把 currentTime 往回拉或重载视频（保留手动拖动）</div>
+            <div class="toggle-desc">拦截脚本回拉 currentTime 或同源重载（保留手动拖动）</div>
           </div>
           <label class="switch small">
             <input type="checkbox" id="toggleBlockAutoRewind" checked>
@@ -103,10 +108,54 @@
         <div class="toggle-row">
           <div class="toggle-info">
             <div class="toggle-title">防脚本自动暂停</div>
-            <div class="toggle-desc">拦截非手动点击触发的 video.pause()（你仍可手动暂停）</div>
+            <div class="toggle-desc">拦截非手动点击触发的 video.pause()（保留手动暂停）</div>
           </div>
           <label class="switch small">
             <input type="checkbox" id="toggleBlockAutoPause" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <div class="toggle-title">播完自动回到开头</div>
+            <div class="toggle-desc">视频播放结束后自动把进度条重置回 00:00（不干扰自动切下集）</div>
+          </div>
+          <label class="switch small">
+            <input type="checkbox" id="toggleRewindOnEnd" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <div class="toggle-title">起播自动从头播放</div>
+            <div class="toggle-desc">新打开视频首次起播时自动重置到 00:00，适合完整重温</div>
+          </div>
+          <label class="switch small">
+            <input type="checkbox" id="toggleStartFromZero">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <div class="toggle-title">自动静音播放</div>
+            <div class="toggle-desc">倍速观看或看字幕时保持静音，并规避自动播放限制 (Alt+M)</div>
+          </div>
+          <label class="switch small">
+            <input type="checkbox" id="toggleAutoMute">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <div class="toggle-title">页内悬浮控制器 <span class="tag new">全屏可用</span></div>
+            <div class="toggle-desc">视频页左上角显示可拖动迷你控制条，不触发失焦</div>
+          </div>
+          <label class="switch small">
+            <input type="checkbox" id="toggleShowHud" checked>
             <span class="slider"></span>
           </label>
         </div>
@@ -154,16 +203,17 @@
           </div>
         </div>
 
-        <div class="actions-row">
-          <button id="btnForcePlay" class="action-btn primary">▶ 强制恢复播放</button>
-          <button id="btnResetSite" class="action-btn secondary">↺ 重置本站设置</button>
+        <div class="actions-row four-cols">
+          <button id="btnForcePlay" class="action-btn primary" title="强制恢复暂停的视频播放（必要时自动静音兜底）">▶ 续播</button>
+          <button id="btnRewindZero" class="action-btn secondary" title="立即把视频进度条回到 00:00 (Alt+0)">⏮ 归零</button>
+          <button id="btnTogglePip" class="action-btn secondary" title="开启或退出画中画">⧉ 画中画</button>
+          <button id="btnResetSite" class="action-btn secondary" title="清除当前网站保存的配置">↺ 重置</button>
         </div>
       </section>
     </main>
 
     <footer class="footer">
-      <span>快捷键（不失焦）：</span>
-      <code>Alt+[</code> 减速 · <code>Alt+]</code> 加速 · <code>Alt+\</code> 1x · <code>Alt+P</code> 防暂停
+      <code>Alt+[</code> 减 · <code>Alt+]</code> 加 · <code>Alt+\</code> 1x · <code>Alt+M</code> 静音 · <code>Alt+0</code> 归零 · <code>Alt+H</code> 浮窗
     </footer>
   </div>
   <script src="popup.js"></script>
