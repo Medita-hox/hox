@@ -47,7 +47,7 @@
 
 1.该插件尽管可以强制加速网页视频，但是可能服务器端会有检测，导致看完视频完成度未完成。
 2.该插件由个人制作，开发者不为使用者使用该插件造成的任何事情负责。
-3.https://github.com/Medita-hox/hox/releases/tag/v1.3.0   
+3.https://github.com/Medita-hox/hox/releases/tag/v1.3.0  可在此处下载该插件
 4.勒克莱尔
 
 
