@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>网页倍速助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="logo">⚡</div>
+        <div class="brand-text">
+          <h1>网页倍速助手</h1>
+          <div id="siteHost" class="site-host">读取当前页面...</div>
+        </div>
+      </div>
+      <label class="switch" title="针对当前网站开启或关闭">
+        <input type="checkbox" id="toggleEnabled">
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <div id="unsupportedNotice" class="notice hidden">
+      当前页面属于浏览器内置页面，无法注入倍速控制脚本。请切换到目标学习/视频网页后再打开插件。
+    </div>
+
+    <div id="reloadNotice" class="notice hidden">
+      ⚠️ 尚未连接到当前网页脚本（安装或更新插件后旧标签页不会自动注入）。请先按 <strong>F5 刷新网页</strong> 后再使用！
+    </div>
+
+    <main id="mainControls">
+      <section class="card speed-card">
+        <div class="speed-header">
+          <span class="section-label">播放倍速</span>
+          <div class="speed-readout-wrap">
+            <button id="btnDecrease" class="step-btn" title="减速 0.25x">−</button>
+            <div class="speed-input-box">
+              <input type="number" id="rateInput" min="0.1" max="16" step="0.05" value="1.00">
+              <span>x</span>
+            </div>
+            <button id="btnIncrease" class="step-btn" title="加速 0.25x">+</button>
+          </div>
+        </div>
+
+        <input type="range" id="rateSlider" min="0.25" max="4" step="0.05" value="1">
+        <div class="slider-marks">
+          <span>0.25x</span>
+          <span>1.0x</span>
+          <span>2.0x</span>
+          <span>3.0x</span>
+          <span>4.0x</span>
+        </div>
+
+        <div class="presets" id="presetButtons">
+          <button data-rate="1">1.0x</button>
+          <button data-rate="1.25">1.25x</button>
+          <button data-rate="1.5">1.5x</button>
+          <button data-rate="2">2.0x</button>
+          <button data-rate="2.5">2.5x</button>
+          <button data-rate="3">3.0x</button>
+          <button data-rate="4">4.0x</button>
+        </div>
+      </section>
+
+      <section class="card toggles-card">
+        <div class="section-label">防检测与防回退策略</div>
+
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <div class="toggle-title">隐身倍速模式 <span class="tag recommended">推荐</span></div>
+            <div class="toggle-desc">向网页伪装倍速为 1.0x，拦截 ratechange 与重置倍速</div>
+          </div>
+          <label class="switch small">
+            <input type="checkbox" id="toggleStealth" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <div class="toggle-title">防强制回退进度 <span class="tag recommended">推荐</span></div>
+            <div class="toggle-desc">拦截脚本强制把 currentTime 往回拉或重载视频（保留手动拖动）</div>
+          </div>
+          <label class="switch small">
+            <input type="checkbox" id="toggleBlockAutoRewind" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <div class="toggle-title">防失焦 / 切屏暂停</div>
+            <div class="toggle-desc">拦截 blur 与 visibilitychange，点插件或切标签页不暂停</div>
+          </div>
+          <label class="switch small">
+            <input type="checkbox" id="toggleAntiBlur" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <div class="toggle-title">防脚本自动暂停</div>
+            <div class="toggle-desc">拦截非手动点击触发的 video.pause()（你仍可手动暂停）</div>
+          </div>
+          <label class="switch small">
+            <input type="checkbox" id="toggleBlockAutoPause" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <div class="toggle-title">控制台调试日志</div>
+            <div class="toggle-desc">在 F12 Console 打印暂停/回退调用栈，便于排查顽固网页</div>
+          </div>
+          <label class="switch small">
+            <input type="checkbox" id="toggleDebugLog">
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+
+      <section class="card status-card">
+        <div class="status-top">
+          <span class="section-label">页面实时状态</span>
+          <span id="videoSummary" class="video-badge">正在扫描视频...</span>
+        </div>
+
+        <div id="lastEventBar" class="last-event hidden"></div>
+
+        <div class="stats-grid five-cols">
+          <div class="stat-item">
+            <span class="stat-val" id="statRateChange">0</span>
+            <span class="stat-label">倍速事件</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-val" id="statResets">0</span>
+            <span class="stat-label">重置倍速</span>
+          </div>
+          <div class="stat-item highlight">
+            <span class="stat-val" id="statRewinds">0</span>
+            <span class="stat-label">强制回退</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-val" id="statPauses">0</span>
+            <span class="stat-label">自动暂停</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-val" id="statBlur">0</span>
+            <span class="stat-label">失焦检测</span>
+          </div>
+        </div>
+
+        <div class="actions-row">
+          <button id="btnForcePlay" class="action-btn primary">▶ 强制恢复播放</button>
+          <button id="btnResetSite" class="action-btn secondary">↺ 重置本站设置</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>快捷键（不失焦）：</span>
+      <code>Alt+[</code> 减速 · <code>Alt+]</code> 加速 · <code>Alt+\</code> 1x · <code>Alt+P</code> 防暂停
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
