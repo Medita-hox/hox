@@ -1,0 +1,119 @@
+name: Release Extension
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布版本号（留空则自动读取 manifest.json，如 v1.3.0）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and package extension
+        id: pkg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          MANIFEST_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('manifest.json', 'utf8')).version")
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG_NAME="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG_NAME="$REF_NAME"
+          else
+            TAG_NAME="v${MANIFEST_VERSION}"
+          fi
+
+          ASSET_NAME="stealth-speed-${TAG_NAME}.zip"
+
+          zip -r "$ASSET_NAME" \
+            manifest.json \
+            background.js \
+            bridge.js \
+            hook.js \
+            popup.html \
+            popup.css \
+            popup.js \
+            README.md \
+            icons \
+            -x '**/.DS_Store' '**/Thumbs.db'
+
+          echo "=== Packaged ZIP contents ==="
+          unzip -l "$ASSET_NAME"
+
+          SHA256=$(sha256sum "$ASSET_NAME" | awk '{print $1}')
+
+          {
+            echo "tag_name=${TAG_NAME}"
+            echo "asset_name=${ASSET_NAME}"
+            echo "manifest_version=${MANIFEST_VERSION}"
+            echo "sha256=${SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate release notes
+        env:
+          TAG_NAME: ${{ steps.pkg.outputs.tag_name }}
+          ASSET_NAME: ${{ steps.pkg.outputs.asset_name }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const { TAG_NAME, ASSET_NAME, SHA256 } = process.env;
+            const notes = [
+              `## 网页倍速助手 (Stealth Speed Controller) ${TAG_NAME}`,
+              "",
+              "专为容易在改倍速时自动暂停或回退的视频 / 课程网页设计的 Chrome / Edge（Manifest V3）浏览器扩展。",
+              "",
+              "### 下载与安装方法（Chrome / Edge）",
+              "",
+              `1. 在下方 **Assets** 中点击下载 **\`${ASSET_NAME}\`**。`,
+              "2. 将压缩包**解压到一个固定文件夹**（安装后请勿删除该文件夹）。",
+              "3. 打开浏览器扩展管理页面：",
+              "   - Chrome：`chrome://extensions`",
+              "   - Edge：`edge://extensions`",
+              "4. 打开右上角的 **开发者模式**。",
+              "5. 点击 **加载已解压的扩展程序**，选择刚才解压出来的文件夹（文件夹内应直接包含 `manifest.json`）。",
+              "6. 若之前已安装旧版本，用新文件覆盖原文件夹后，在扩展管理页点击插件右下角 **刷新（↻）**，再刷新目标视频网页即可生效。",
+              "",
+              "### 文件校验",
+              "",
+              `- 文件名：\`${ASSET_NAME}\``,
+              `- SHA256：\`${SHA256}\``
+            ].join("\n");
+            fs.writeFileSync("release_notes.md", notes + "\n", "utf8");
+          '
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.pkg.outputs.tag_name }}
+          ASSET_NAME: ${{ steps.pkg.outputs.asset_name }}
+        run: |
+          set -euo pipefail
+          TITLE="网页倍速助手 (Stealth Speed) ${TAG_NAME}"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$ASSET_NAME" --clobber
+            gh release edit "$TAG_NAME" --title "$TITLE" --notes-file release_notes.md
+          else
+            gh release create "$TAG_NAME" "$ASSET_NAME" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file release_notes.md \
+              --latest
+          fi
